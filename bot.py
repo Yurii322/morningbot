@@ -48,13 +48,14 @@ def get_json(url, data=None, timeout=20):
         return json.load(r)
 
 
-def telegram(method, timeout=20, **data):
-    return get_json(f"https://api.telegram.org/bot{TOKEN}/{method}", data, timeout)
+def telegram(method, _wait=20, **data):
+    return get_json(f"https://api.telegram.org/bot{TOKEN}/{method}", data, _wait)
 
 
-def send(text, chat=None):
+def send(text, chat=None, keyboard=None):
     try:
-        telegram("sendMessage", chat_id=chat or CHAT_ID, text=text)
+        extra = {"reply_markup": json.dumps(keyboard)} if keyboard else {}
+        telegram("sendMessage", chat_id=chat or CHAT_ID, text=text, **extra)
         return True
     except Exception as e:
         # без URL у журналі: у ньому є токен
@@ -109,16 +110,53 @@ def server_status():
     return "🖥 Сервер: " + "; ".join(lines)
 
 
-def reminders_text():
-    if not state["reminders"]:
-        return "📝 Нагадувань немає"
-    return "📝 Нагадування:\n" + "\n".join(f"{i}. {t}" for i, t in enumerate(state["reminders"], 1))
+def tasks():
+    """Список справ. Старі нагадування (просто рядки) переводить у новий формат."""
+    items = state["reminders"]
+    for i, t in enumerate(items):
+        if isinstance(t, str):
+            items[i] = {"id": int(time.time() * 1000) + i, "text": t, "done": False}
+    return items
+
+
+def add_tasks(text):
+    added = 0
+    for line in text.splitlines():
+        line = line.strip()
+        if line:
+            tasks().append({"id": time.time_ns() // 1000, "text": line[:200], "done": False})
+            added += 1
+    save()
+    return added
+
+
+def checklist():
+    """Повертає текст і кнопки списку."""
+    items = tasks()
+    if not items:
+        return "📝 Список порожній. Напиши, що додати.", {"inline_keyboard": []}
+    done = sum(t["done"] for t in items)
+    rows = [[{"text": f"{'✅' if t['done'] else '⬜️'} {t['text']}",
+              "callback_data": f"t:{t['id']}"}] for t in items]
+    if done:
+        rows.append([{"text": "🧹 Прибрати виконані", "callback_data": "clear"}])
+    return f"📝 Мій список: виконано {done} з {len(items)}", {"inline_keyboard": rows}
+
+
+def send_checklist():
+    text, keyboard = checklist()
+    return send(text, keyboard=keyboard)
+
+
+def clear_done():
+    state["reminders"] = [t for t in tasks() if not t["done"]]
+    save()
 
 
 def report():
     parts = [f"Доброго ранку! {warsaw_now():%d.%m.%Y}"]
     for name, part in (("Погода", weather), ("Курс", rates),
-                       ("Сервер", server_status), ("Нагадування", reminders_text)):
+                       ("Сервер", server_status)):
         try:
             parts.append(part())
         except Exception as e:
@@ -166,44 +204,86 @@ def schedule():
             if REPORT_HOUR <= now.hour < REPORT_HOUR + 3 and state["last_report"] != today:
                 if send(report()):
                     state["last_report"] = today
-                    save()
+                    clear_done()  # вчорашні виконані зникають
+                    if tasks():
+                        send_checklist()
         except Exception as e:
             print("schedule:", type(e).__name__, flush=True)
         time.sleep(30)
 
 
-HELP = ("/report — звіт зараз\n/home — чи бачу iPhone\n/add текст — додати нагадування\n"
-        "/list — список\n/del номер — видалити")
+HELP = ("Просто напиши справу, і я додам її в список "
+        "(кожен рядок окремо).\n\n"
+        "/list — список із кнопками\n/report — звіт зараз\n/home — чи бачу iPhone\n"
+        "/del номер — видалити (рахуй зверху)")
 
 
-def answer(text):
-    cmd, _, arg = text.strip().partition(" ")
-    arg = arg.strip()
+def handle(text):
+    text = text.strip()
+    if not text:
+        return
+    if not text.startswith("/"):
+        add_tasks(text)
+        send_checklist()
+        return
+    cmd, *rest = text.split(maxsplit=1)
+    arg = rest[0] if rest else ""
     if cmd == "/report":
-        return report()
-    if cmd == "/home":
+        send(report())
+        if tasks():
+            send_checklist()
+    elif cmd == "/home":
         if not PHONE_IP:
-            return "PHONE_IP не задано"
-        return "iPhone відповідає 🏠" if phone_answers() else "iPhone зараз не відповідає (може спати)"
-    if cmd == "/add" and arg:
-        state["reminders"].append(arg)
+            send("PHONE_IP не задано")
+        else:
+            send("iPhone відповідає 🏠" if phone_answers() else "iPhone зараз не відповідає (може спати)")
+    elif cmd == "/add" and add_tasks(arg):
+        send_checklist()
+    elif cmd == "/list":
+        send_checklist()
+    elif cmd == "/del" and arg.isdigit() and 1 <= int(arg) <= len(tasks()):
+        tasks().pop(int(arg) - 1)
         save()
-        return "Додав.\n" + reminders_text()
-    if cmd == "/del" and arg.isdigit() and 1 <= int(arg) <= len(state["reminders"]):
-        state["reminders"].pop(int(arg) - 1)
+        send_checklist()
+    else:
+        send(HELP)
+
+
+def press(query):
+    """Натискання кнопки у списку."""
+    msg = query.get("message") or {}
+    if str(msg.get("chat", {}).get("id", "")) != CHAT_ID:
+        return
+    data = query.get("data", "")
+    if data == "clear":
+        clear_done()
+    elif data.startswith("t:"):
+        for t in tasks():
+            if str(t["id"]) == data[2:]:
+                t["done"] = not t["done"]
         save()
-        return "Видалив.\n" + reminders_text()
-    if cmd == "/list":
-        return reminders_text()
-    return HELP
+    text, keyboard = checklist()
+    for method, params in (
+            ("answerCallbackQuery", {"callback_query_id": query["id"]}),
+            ("editMessageText", {"chat_id": CHAT_ID, "message_id": msg["message_id"],
+                                 "text": text, "reply_markup": json.dumps(keyboard)})):
+        try:
+            telegram(method, **params)
+        except Exception as e:
+            print(method, "failed:", type(e).__name__, flush=True)
 
 
 def listen():
     offset = 0
     while True:
         try:
-            for u in telegram("getUpdates", offset=offset)["result"]:
+            # довге очікування: кнопки реагують одразу
+            for u in telegram("getUpdates", _wait=70, offset=offset, timeout=50)["result"]:
                 offset = u["update_id"] + 1
+                if "callback_query" in u:
+                    if CHAT_ID:
+                        press(u["callback_query"])
+                    continue
                 msg = u.get("message") or {}
                 chat = str(msg.get("chat", {}).get("id", ""))
                 if not chat:
@@ -211,11 +291,10 @@ def listen():
                 if not CHAT_ID:
                     send(f"Твій CHAT_ID: {chat}", chat)
                 elif chat == CHAT_ID:  # чужим не відповідаємо
-                    send(answer(msg.get("text", "")))
+                    handle(msg.get("text", ""))
         except Exception as e:
             print("listen:", type(e).__name__, flush=True)
             time.sleep(10)
-        time.sleep(3)
 
 
 class Alive(BaseHTTPRequestHandler):
